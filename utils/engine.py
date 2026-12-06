@@ -136,8 +136,21 @@ def build_decisions(inventory, forecast, expiry, transfers, procurement):
 def apply_transfer(inventory, proposal):
     df = inventory.copy()
     src = (df.facility == proposal["source"]) & (df.medicine == proposal["medicine"]) & (df.batch == proposal["batch"])
-    units = int(proposal["suggested_units"])
-    if src.sum()!=1 or units<=0: return df, "Transfer blocked: invalid batch or quantity."
+    raw_units = proposal["suggested_units"]
+    valid_integer = isinstance(raw_units, (int, np.integer))
+    valid_float = (
+        isinstance(raw_units, (float, np.floating))
+        and np.isfinite(raw_units)
+        and raw_units.is_integer()
+    )
+    if (
+        isinstance(raw_units, (bool, np.bool_))
+        or not (valid_integer or valid_float)
+        or raw_units <= 0
+        or src.sum() != 1
+    ):
+        return df, "Transfer blocked: invalid batch or quantity."
+    units = int(raw_units)
     r = df.loc[src].iloc[0].copy()
     valid = df[(df.facility == r.facility)&(df.medicine == r.medicine)&(pd.to_datetime(df.expiry_date).dt.date > date.today())]
     if r.quantity < units or valid.quantity.sum()-units < valid.minimum_reserve.max() or pd.Timestamp(r.expiry_date).date() <= date.today()+timedelta(days=14): return df, "Transfer blocked: stock, reserve or expiry constraint."

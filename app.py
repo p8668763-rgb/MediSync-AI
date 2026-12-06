@@ -4,7 +4,7 @@ import pandas as pd
 import re
 import plotly.express as px
 import plotly.graph_objects as go
-from datetime import date, timedelta
+from datetime import date
 from utils.engine import (
     load_inventory, load_consumption, load_facilities, build_forecast,
     build_expiry_risks, build_transfer_recommendations, build_procurement,
@@ -64,10 +64,7 @@ def feature_header(title, subtitle, image, alt):
     with image_column:
         feature_image(image, alt)
 
-def status_badge(value):
-    return value
-
-def dashboard_action_context(item, forecast):
+def dashboard_action_context(item):
     title = item["title"]
     priority = item["priority"].upper()
 
@@ -95,12 +92,6 @@ def dashboard_action_context(item, forecast):
             raise ValueError(f"Unable to identify the transfer route in action: {item['action']}")
         destination = destination.removesuffix(".")
         facility = f"{source} → {destination}"
-        destination_risk = forecast.loc[
-            (forecast["medicine"] == medicine) & (forecast["facility"] == destination),
-            "risk",
-        ]
-        if not destination_risk.empty:
-            priority = str(destination_risk.iloc[0]).upper()
         category = "Redistribution"
         impact = "Improve receiving-site cover while protecting donor reserves."
     else:
@@ -130,13 +121,21 @@ if page == "Network Dashboard":
     c4.metric("Transfer proposals", stubs, "Before authorisation")
     st.markdown("### Facility network")
     facility_cards(inventory, facilities, forecast)
-    st.plotly_chart(heatmap(inventory), width="stretch")
+    st.plotly_chart(
+        heatmap(inventory),
+        width="stretch",
+        alt="Inventory heatmap comparing medicine stock units across the five simulated hospitals.",
+    )
     st.markdown("### Network inventory")
     summary = inventory.groupby("facility", as_index=False)["quantity"].sum().sort_values("quantity", ascending=False)
     fig = px.bar(summary, x="facility", y="quantity", template="medisync")
     fig.update_traces(marker_color=NETWORK_COLOR)
     fig.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", height=310, margin=dict(l=10,r=10,t=20,b=10))
-    st.plotly_chart(fig, width="stretch")
+    st.plotly_chart(
+        fig,
+        width="stretch",
+        alt="Total medicine stock units held at each simulated hospital.",
+    )
     st.markdown("### Immediate attention")
     urgent = forecast[forecast["risk"].isin(["High","Medium"])].sort_values("days_until_stockout")
     if urgent.empty:
@@ -178,12 +177,13 @@ if page == "Network Dashboard":
 
     st.markdown("### AI action queue")
     for index, item in enumerate(decisions[:4]):
-        context = dashboard_action_context(item, forecast)
+        context = dashboard_action_context(item)
         badge_color = {
             "HIGH": "red",
+            "CRITICAL": "red",
             "MEDIUM": "orange",
             "LOW": "green",
-            "ACTION": "blue",
+            "ACTION": "violet",
         }[context["priority"]]
         with st.container(border=True, height="stretch", key=f"dashboard_action_card_{index}"):
             title_column, severity_column = st.columns([0.85, 0.15], vertical_alignment="center")
@@ -213,7 +213,12 @@ elif page == "Inventory Management":
     view = inventory.copy()
     if selected_facility != "All facilities": view = view[view.facility == selected_facility]
     if selected_med != "All medicines": view = view[view.medicine == selected_med]
-    st.dataframe(view.sort_values(["facility","medicine"]), use_container_width=True, hide_index=True)
+    st.dataframe(
+        view.sort_values(["facility", "medicine"]),
+        width="stretch",
+        hide_index=True,
+        alt="Filtered medicine stock records by facility, medicine, and batch.",
+    )
     st.markdown("### Update a stock record")
     with st.form("stock_update"):
         a,b,c = st.columns(3)
@@ -281,7 +286,8 @@ elif page == "Predictive Intelligence":
 
     st.dataframe(
         forecast_display.drop(columns=["_priority"]),
-        use_container_width=True
+        width="stretch",
+        alt="Daily demand, stockout days, and risk classification for each facility and medicine.",
     )
 
     fig = px.bar(forecast, x="facility", y="days_until_stockout", color="risk", facet_col="medicine", facet_col_wrap=2,
@@ -291,9 +297,17 @@ elif page == "Predictive Intelligence":
         if medicine in MEDICINE_COLORS:
             annotation.font.color = MEDICINE_COLORS[medicine]
     fig.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", height=550, margin=dict(t=35,b=10))
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(
+        fig,
+        width="stretch",
+        alt="Days of stock remaining by hospital and medicine, colored by stockout risk.",
+    )
     selected = st.selectbox("Forecast facility", facilities.facility.tolist())
-    st.plotly_chart(depletion(forecast, selected), use_container_width=True)
+    st.plotly_chart(
+        depletion(forecast, selected),
+        width="stretch",
+        alt=f"Projected inventory depletion by medicine at {selected} over 14 days.",
+    )
     st.caption("Days until stockout = available quantity ÷ average daily use. Reorder lead time and safety stock are considered separately in procurement planning.")
 
 elif page == "Expiry Intelligence":
@@ -358,7 +372,11 @@ elif page == "Expiry Intelligence":
         hide_index=True,
         alt="Medicine batches sorted by expiry date with stock quantity and risk status",
     )
-    st.plotly_chart(expiry_chart(expiry), width="stretch")
+    st.plotly_chart(
+        expiry_chart(expiry),
+        width="stretch",
+        alt="Medicine batches ordered by days to expiry, with risk shown by outline color.",
+    )
     st.markdown("### Suggested actions")
     st.caption("Review batches in FEFO order. Recommendations are simulated and require authorised staff review.")
     if expiry_sorted.empty:
@@ -426,7 +444,12 @@ elif page == "Stock Exchange":
     if transfers.empty:
         st.success("No eligible transfer proposals under current stock and reserve constraints.")
     else:
-        st.dataframe(transfers, use_container_width=True, hide_index=True)
+        st.dataframe(
+            transfers,
+            width="stretch",
+            hide_index=True,
+            alt="Proposed medicine transfers with source, destination, quantity, and route details.",
+        )
         st.markdown("### Review and approve a transfer")
         choices = [f"{r['medicine']} · {r['source']} → {r['destination']} · {r['suggested_units']} units · {r['batch']}" for _,r in transfers.iterrows()]
         choice = st.selectbox("Proposed transfer", choices)
@@ -450,12 +473,22 @@ elif page == "Stock Exchange":
             st.rerun()
     if st.session_state.transfers:
         st.markdown("### Transfer activity")
-        st.dataframe(pd.DataFrame(st.session_state.transfers), use_container_width=True, hide_index=True)
+        st.dataframe(
+            pd.DataFrame(st.session_state.transfers),
+            width="stretch",
+            hide_index=True,
+            alt="Previously approved simulated medicine transfers.",
+        )
 
 elif page == "Procurement Planning":
     header("Intelligent Procurement Planning", "Calculate suggested purchase quantities using demand, safety stock and supplier lead time.")
     st.info("Recommendations are generated from synthetic consumption rates and configured lead times.")
-    st.dataframe(procurement.sort_values("priority_score", ascending=False), use_container_width=True, hide_index=True)
+    st.dataframe(
+        procurement.sort_values("priority_score", ascending=False),
+        width="stretch",
+        hide_index=True,
+        alt="Medicine reorder quantities and priority scores by hospital.",
+    )
     st.markdown("### Procurement logic")
     st.latex(r"Reorder\ Point = (Average\ Daily\ Use \\times Lead\ Time) + Safety\ Stock")
     st.latex(r"Suggested\ Order = max(0, Target\ Stock - Available\ Stock)")
@@ -561,7 +594,7 @@ elif page == "AI Decision Centre":
             priority = str(item["priority"]).upper()
             if priority not in severity_styles:
                 raise ValueError(f"Unsupported AI decision priority: {item['priority']}")
-            context = dashboard_action_context(item, forecast)
+            context = dashboard_action_context(item)
             if context["category"] not in category_icons:
                 raise ValueError(
                     f"Unsupported AI decision category: {context['category']}"
@@ -626,14 +659,26 @@ elif page == "Reports & Analytics":
         fig = px.bar(risk_counts, y="risk", x="records", orientation="h", color="risk",
                      color_discrete_map=STOCKOUT_RISK_COLORS, template="medisync")
         fig.update_layout(paper_bgcolor="rgba(0,0,0,0)", height=330, title="Stockout risk distribution")
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(
+            fig,
+            width="stretch",
+            alt="Count of high, medium, and low stockout-risk facility-medicine pairs.",
+        )
     with b:
         exp_counts = expiry["risk"].value_counts().rename_axis("risk").reset_index(name="batches")
         fig = px.bar(exp_counts, x="risk", y="batches", color="risk", template="medisync",
                      color_discrete_map=EXPIRY_RISK_COLORS)
         fig.update_layout(paper_bgcolor="rgba(0,0,0,0)", height=330, title="Expiry risk by batch")
-        st.plotly_chart(fig, use_container_width=True)
-    st.plotly_chart(heatmap(inventory), use_container_width=True)
+        st.plotly_chart(
+            fig,
+            width="stretch",
+            alt="Count of batches in each expiry-risk classification.",
+        )
+    st.plotly_chart(
+        heatmap(inventory),
+        width="stretch",
+        alt="Inventory heatmap comparing medicine stock units across the five simulated hospitals.",
+    )
     st.markdown("### Download current network data")
     csv = st.session_state.inventory.to_csv(index=False).encode("utf-8")
     st.download_button("Download inventory CSV", csv, "medisync_inventory.csv", "text/csv")
@@ -652,9 +697,25 @@ elif page == "Emergency Simulator":
     a.metric("Baseline high-risk pairs", int((forecast.risk == "High").sum()))
     b.metric("Scenario high-risk pairs", int((stressed.risk == "High").sum()))
     comparison = forecast.merge(stressed, on=["facility","medicine"], suffixes=("_baseline","_scenario"))
-    st.dataframe(comparison[["facility","medicine","days_until_stockout_baseline","days_until_stockout_scenario","risk_scenario"]], hide_index=True)
+    st.dataframe(
+        comparison[[
+            "facility",
+            "medicine",
+            "days_until_stockout_baseline",
+            "days_until_stockout_scenario",
+            "risk_scenario",
+        ]],
+        width="stretch",
+        hide_index=True,
+        alt="Baseline and scenario stockout days and scenario risk by hospital and medicine.",
+    )
     st.subheader("Scenario transfer proposals")
-    st.dataframe(build_transfer_recommendations(inventory, stressed, facilities), hide_index=True)
+    st.dataframe(
+        build_transfer_recommendations(inventory, stressed, facilities),
+        width="stretch",
+        hide_index=True,
+        alt="Transfer proposals calculated from the selected facility's stressed demand.",
+    )
     st.caption("What-if analysis only; no inventory changes are saved.")
 
 elif page == "Model Validation":
@@ -829,7 +890,11 @@ elif page == "Model Validation":
         height=390,
         margin=dict(l=20, r=20, t=75, b=25),
     )
-    st.plotly_chart(fig, width="stretch")
+    st.plotly_chart(
+        fig,
+        width="stretch",
+        alt=f"Observed {selected_medicine} demand and its seven-day forecast at {selected_facility}.",
+    )
     st.caption(
         "The shaded region is the seven-day horizon. Future points repeat the existing "
         "weighted daily-use estimate; the model does not provide day-by-day changes or confidence intervals."
@@ -935,9 +1000,23 @@ elif page == "Digital Twin":
     scenario=forecast.copy(); scenario.daily_use*=shock; scenario.days_until_stockout=scenario.quantity/scenario.daily_use
     plan=route_plan(inventory,scenario,facilities,max_km)
     result=simulate(inventory,forecast,plan,days,shock)
-    st.dataframe(result.groupby('policy').tail(1),hide_index=True)
-    st.plotly_chart(px.line(result,x='day',y='unmet_units',color='policy',template='medisync'),use_container_width=True)
-    st.dataframe(plan,hide_index=True)
+    st.dataframe(
+        result.groupby("policy").tail(1),
+        width="stretch",
+        hide_index=True,
+        alt="Final unmet-demand and expired-stock outcomes by digital-twin policy.",
+    )
+    st.plotly_chart(
+        px.line(result, x="day", y="unmet_units", color="policy", template="medisync"),
+        width="stretch",
+        alt="Cumulative unmet demand over time with and without redistribution.",
+    )
+    st.dataframe(
+        plan,
+        width="stretch",
+        hide_index=True,
+        alt="Proposed transport-aware medicine transfers for the digital-twin scenario.",
+    )
     st.caption("No procurement arrivals or repeated replanning; fractional demand represents expected consumption. No saved stock is changed.")
 
 
@@ -961,11 +1040,47 @@ if page == 'Resilience Lab':
         summary,series,plans,risks,orders=st.session_state.resilience_result
         best=summary.sort_values('score').iloc[0]; base=summary.iloc[0]
         a,b,c=st.columns(3); a.metric('Recommended policy',best.policy); b.metric('Unmet units avoided',round(base.unmet-best.unmet,1)); c.metric('Estimated cost units',round(best.cost,1))
-        st.dataframe(summary.round(2),hide_index=True,use_container_width=True)
-        st.plotly_chart(px.line(series,x='day',y='unmet',color='policy',template='medisync',title='Cumulative unmet demand'),use_container_width=True)
-        st.plotly_chart(px.bar(summary,x='policy',y='waste',template='medisync',title='Expired units'),use_container_width=True)
-        st.markdown('### Prediction agent: seven-day stockout probability'); st.dataframe(risks.sort_values('stockout_probability_7d',ascending=False),hide_index=True)
-        st.markdown('### Logistics and procurement agents: proposed actions'); chosen=st.selectbox('Inspect policy',summary.policy.tolist(),index=summary.policy.tolist().index(best.policy)); st.dataframe(plans[chosen],hide_index=True); st.dataframe(orders[chosen].query('order_units > 0'),hide_index=True)
+        st.dataframe(
+            summary.round(2),
+            width="stretch",
+            hide_index=True,
+            alt="Outcome and decision scores for all four simulated resilience policies.",
+        )
+        st.plotly_chart(
+            px.line(series, x="day", y="unmet", color="policy", template="medisync", title="Cumulative unmet demand"),
+            width="stretch",
+            alt="Cumulative unmet medicine demand over time for each resilience policy.",
+        )
+        st.plotly_chart(
+            px.bar(summary, x="policy", y="waste", template="medisync", title="Expired units"),
+            width="stretch",
+            alt="Estimated expired medicine units under each resilience policy.",
+        )
+        st.markdown("### Prediction agent: seven-day stockout probability")
+        st.dataframe(
+            risks.sort_values("stockout_probability_7d", ascending=False),
+            width="stretch",
+            hide_index=True,
+            alt="Seven-day stockout probability by hospital and medicine.",
+        )
+        st.markdown("### Logistics and procurement agents: proposed actions")
+        chosen = st.selectbox(
+            "Inspect policy",
+            summary.policy.tolist(),
+            index=summary.policy.tolist().index(best.policy),
+        )
+        st.dataframe(
+            plans[chosen],
+            width="stretch",
+            hide_index=True,
+            alt=f"Proposed medicine transfers under the {chosen} policy.",
+        )
+        st.dataframe(
+            orders[chosen].query("order_units > 0"),
+            width="stretch",
+            hide_index=True,
+            alt=f"Positive procurement quantities under the {chosen} policy.",
+        )
         st.info('Decision score = 100 × vulnerability-weighted unmet units + expired units + illustrative cost. Allocation uses horizon-level optimisation; daily simulation checks actual timing. Proposals require human review and are not executed here.')
         st.download_button('Export policy comparison',summary.to_csv(index=False),'policy_comparison.csv','text/csv')
 

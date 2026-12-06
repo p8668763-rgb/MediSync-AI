@@ -2,7 +2,6 @@ import numpy as np
 import pandas as pd
 from datetime import date, timedelta
 from sklearn.ensemble import RandomForestRegressor
-from utils.engine import build_transfer_recommendations as base_transfers
 
 def model_lab(history):
     rows=[]
