@@ -1,7 +1,10 @@
 import numpy as np
 import pandas as pd
+import hashlib
+import json
 from datetime import date, timedelta
 from sklearn.ensemble import RandomForestRegressor
+from utils.engine import inventory_revision
 
 def model_lab(history):
     rows=[]
@@ -20,7 +23,7 @@ def model_lab(history):
 # Synthetic route assumptions, not live road distances.
 ROUTES=np.array([[0,45,55,75,85],[45,0,25,50,95],[55,25,0,35,80],[75,50,35,0,45],[85,95,80,45,0]])
 def route_plan(inventory,forecast,facilities,max_km=100):
-    names=facilities.facility.tolist(); rows=[]
+    names=facilities.facility.tolist(); rows=[]; revision=inventory_revision(inventory)
     for med,g in forecast.groupby('medicine'):
         surplus={r.facility:max(0,int(r.quantity-r.minimum_reserve-14*r.daily_use)) for r in g.itertuples()}
         batches=inventory[inventory.medicine==med].copy(); remaining=batches.quantity.astype(int).to_dict()
@@ -35,9 +38,13 @@ def route_plan(inventory,forecast,facilities,max_km=100):
             for km,expiry,i,b,eta in sorted(candidates,key=lambda x:(x[0],x[1])):
                 n=min(need,remaining[i],surplus[b.facility]);
                 if n<=0: continue
-                rows.append(dict(medicine=med,source=b.facility,destination=r.facility,batch=b.batch,source_available_surplus=surplus[b.facility],suggested_units=n,destination_days_of_stock=r.days_until_stockout,source_expiry_days=expiry,distance_km=km,delivery_days=eta,estimated_cost_inr=100+8*km,reason=f'Synthetic route {km} km; arrival in {eta} day(s), donor retains reserve and 14-day demand.'))
+                destination_quantity=int(r.quantity)
+                source_quantity=int(b.quantity)
+                canonical=json.dumps(dict(source=b.facility,destination=r.facility,medicine=med,batch=b.batch,suggested_units=n,inventory_revision=revision),sort_keys=True)
+                transaction_id='TR-'+hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:16]
+                rows.append(dict(transaction_id=transaction_id,inventory_revision=revision,medicine=med,source=b.facility,destination=r.facility,batch=b.batch,source_available_quantity=source_quantity,source_available_surplus=surplus[b.facility],destination_available_quantity=destination_quantity,suggested_units=n,destination_days_of_stock=r.days_until_stockout,source_expiry_days=expiry,distance_km=km,delivery_days=eta,estimated_cost_inr=100+8*km,reason=f'Synthetic route {km} km; arrival in {eta} day(s), donor retains reserve and 14-day demand.'))
                 need-=n; remaining[i]-=n; surplus[b.facility]-=n
-    return pd.DataFrame(rows,columns=['medicine','source','destination','batch','source_available_surplus','suggested_units','destination_days_of_stock','source_expiry_days','distance_km','delivery_days','estimated_cost_inr','reason'])
+    return pd.DataFrame(rows,columns=['transaction_id','inventory_revision','medicine','source','destination','batch','source_available_quantity','source_available_surplus','destination_available_quantity','suggested_units','destination_days_of_stock','source_expiry_days','distance_km','delivery_days','estimated_cost_inr','reason'])
 
 def simulate(inventory,forecast,plans,horizon=30,multiplier=1):
     output=[]

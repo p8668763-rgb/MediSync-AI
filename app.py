@@ -1,4 +1,5 @@
 import streamlit as st
+from streamlit.errors import StreamlitSecretNotFoundError
 from utils.advanced import model_lab, route_plan, simulate
 import pandas as pd
 import re
@@ -8,8 +9,10 @@ from datetime import date
 from utils.engine import (
     load_inventory, load_consumption, load_facilities, build_forecast,
     build_expiry_risks, build_transfer_recommendations, build_procurement,
-    build_decisions, apply_transfer, save_inventory
+    build_decisions, approve_transfer, update_inventory_quantity,
+    reconcile_inventory_session, inventory_revision, AuthorizationError,
 )
+from utils.auth import has_role
 
 st.set_page_config(page_title="MediSync AI", page_icon="🏥", layout="wide", initial_sidebar_state="expanded")
 
@@ -19,9 +22,18 @@ from premium import (
     EXPIRY_RISK_COLORS,
 )
 setup()
+try:
+    AUTH_CONFIGURED = bool(st.secrets.get("auth", {}))
+    ROLE_MAPPING = st.secrets.get("roles", {})
+except StreamlitSecretNotFoundError:
+    AUTH_CONFIGURED = False
+    ROLE_MAPPING = {}
 
-if "inventory" not in st.session_state:
-    st.session_state.inventory = load_inventory()
+try:
+    inventory, inventory_changed = reconcile_inventory_session(st.session_state)
+except (OSError, ValueError, pd.errors.ParserError) as error:
+    st.error(f"Inventory data could not be loaded: {error}")
+    st.stop()
 if "transfers" not in st.session_state:
     st.session_state.transfers = []
 if "page" not in st.session_state:
@@ -47,15 +59,44 @@ with st.sidebar:
     st.success("5 facilities in simulation")
     st.caption("Demo environment • Synthetic data")
     st.caption("MediSync AI / Premium")
+    if st.user.get("is_logged_in", False):
+        email = st.user.get("email", "")
+        st.caption(f"Signed in: {email}")
+        if st.button("Sign out"):
+            st.logout()
+    elif AUTH_CONFIGURED and st.button("Sign in"):
+        st.login()
+    if not AUTH_CONFIGURED:
+        st.caption("Authentication is not configured; inventory changes and approvals are disabled.")
+    elif not st.user.get("is_logged_in", False):
+        st.caption("Sign in to access authorised inventory changes and transfer approvals.")
 
 forecast = build_forecast(inventory, consumption)
 expiry = build_expiry_risks(inventory)
 transfers = route_plan(inventory, forecast, facilities)
-procurement = build_procurement(inventory, forecast, consumption)
+procurement = build_procurement(inventory, forecast)
 decisions = build_decisions(inventory, forecast, expiry, transfers, procurement)
 
 def header(title, subtitle):
     st.markdown(f"<h1 style='margin-bottom:0'>{title}</h1><p style='color:#9fb2c8;margin-top:4px'>{subtitle}</p>", unsafe_allow_html=True)
+
+def user_has_role(role):
+    if not st.user.get("is_logged_in", False):
+        return False
+    return has_role(
+        st.user.get("email", ""),
+        ROLE_MAPPING,
+        role,
+    )
+
+def mutation_auth_context():
+    return {
+        "auth_configured": AUTH_CONFIGURED,
+        "is_authenticated": bool(st.user.get("is_logged_in", False)),
+        "email": st.user.get("email", ""),
+        "role_mapping": ROLE_MAPPING,
+        "hospital_names": load_facilities()["facility"].tolist(),
+    }
 
 def feature_header(title, subtitle, image, alt):
     text_column, image_column = st.columns([1.7, 1], vertical_alignment="center")
@@ -219,22 +260,37 @@ elif page == "Inventory Management":
         hide_index=True,
         alt="Filtered medicine stock records by facility, medicine, and batch.",
     )
-    st.markdown("### Update a stock record")
-    with st.form("stock_update"):
-        a,b,c = st.columns(3)
-        facility = a.selectbox("Facility", facilities["facility"].tolist(), key="edit_fac")
-        medicine = b.selectbox("Medicine", sorted(inventory["medicine"].unique()), key="edit_med")
-        batch = st.selectbox("Batch", sorted(inventory[(inventory.facility == facility) & (inventory.medicine == medicine)].batch.unique().tolist()))
-        quantity = c.number_input("New quantity (units)", min_value=0, max_value=100000, value=0, step=1)
-        submitted = st.form_submit_button("Save inventory quantity")
-        if submitted:
-            mask = (st.session_state.inventory.facility == facility) & (st.session_state.inventory.medicine == medicine) & (st.session_state.inventory.batch == batch)
-            if mask.any():
-                st.session_state.inventory.loc[mask, "quantity"] = int(quantity)
-                save_inventory(st.session_state.inventory)
+    if user_has_role("inventory_manager"):
+        st.markdown("### Update a stock record")
+        with st.form("stock_update"):
+            a,b,c = st.columns(3)
+            facility = a.selectbox("Facility", facilities["facility"].tolist(), key="edit_fac")
+            medicine = b.selectbox("Medicine", sorted(inventory["medicine"].unique()), key="edit_med")
+            batch = st.selectbox("Batch", sorted(inventory[(inventory.facility == facility) & (inventory.medicine == medicine)].batch.unique().tolist()))
+            quantity = c.number_input("New quantity (units)", min_value=0, max_value=100000, value=0, step=1)
+            submitted = st.form_submit_button("Save inventory quantity")
+            if submitted:
+                if not user_has_role("inventory_manager"):
+                    st.error("Inventory changes require an authorised inventory manager.")
+                    st.stop()
+                try:
+                    st.session_state.inventory = update_inventory_quantity(
+                        facility, medicine, batch, int(quantity),
+                        mutation_auth_context(),
+                    )
+                except (OSError, ValueError, AuthorizationError) as error:
+                    st.error(f"Could not update inventory: {error}")
+                    st.stop()
+                st.session_state.inventory_revision = inventory_revision(
+                    st.session_state.inventory
+                )
+                st.session_state.inventory_changed = False
+                st.session_state.pop("resilience_result", None)
+                st.session_state.pop("resilience_settings", None)
                 st.success(f"Updated {medicine} at {facility} to {quantity} units.")
                 st.rerun()
-            else: st.error("Record not found.")
+    else:
+        st.info("Sign in with the inventory_manager or admin role to update stock.")
 
 elif page == "Predictive Intelligence":
     feature_header("Predictive Stockout Intelligence", "Estimate days of stock remaining using recent simulated consumption.", "predictive-monitor.jpg", "A healthcare monitor representing technology used to support clinical operations.")
@@ -441,6 +497,9 @@ elif page == "Expiry Intelligence":
 elif page == "Stock Exchange":
     feature_header("Smart Resource Redistribution", "Match surplus facilities with predicted shortage locations while protecting minimum reserves.", "resource-logistics.jpg", "A worker handling a supply box in a distribution warehouse.")
     st.caption("Proposals are simulated. No real medicine movement or hospital communication occurs.")
+    if st.session_state.get("inventory_changed", False):
+        st.warning("Inventory changed since the last calculation. Transfer proposals have been recalculated from persisted inventory.")
+        st.session_state.inventory_changed = False
     if transfers.empty:
         st.success("No eligible transfer proposals under current stock and reserve constraints.")
     else:
@@ -460,15 +519,31 @@ elif page == "Stock Exchange":
         b.metric("Transfer units", int(row["suggested_units"]))
         c.metric("Destination", row["destination"])
         st.write(f"**Reason:** {row['reason']}")
-        reviewer = st.text_input("Simulated reviewer name")
-        if st.button("Approve simulated transfer", type="primary", disabled=not reviewer.strip()):
-            updated, message = apply_transfer(st.session_state.inventory, row)
-            if not message.startswith("Simulated transfer completed"):
+        can_approve = user_has_role("transfer_approver")
+        if not can_approve:
+            st.info("Sign in with the transfer_approver or admin role to approve transfers.")
+        if st.button("Approve simulated transfer", type="primary", disabled=not can_approve):
+            if not user_has_role("transfer_approver"):
+                st.error("Transfer approval requires an authorised transfer approver.")
+                st.stop()
+            try:
+                updated, message = approve_transfer(row, mutation_auth_context())
+            except (OSError, ValueError, AuthorizationError) as error:
+                st.error(f"Could not approve transfer: {error}")
+                st.stop()
+            if (
+                not message.startswith("Simulated transfer completed")
+                and not message.startswith("Transfer already completed")
+            ):
                 st.error(message)
                 st.stop()
             st.session_state.inventory = updated
-            st.session_state.transfers.append({"medicine":row["medicine"],"source":row["source"],"destination":row["destination"],"batch":row["batch"],"units":int(row["suggested_units"]),"status":"Approved (simulated)","reviewer":reviewer,"date":str(date.today())})
-            save_inventory(updated)
+            st.session_state.inventory_revision = inventory_revision(updated)
+            st.session_state.inventory_changed = False
+            st.session_state.pop("resilience_result", None)
+            st.session_state.pop("resilience_settings", None)
+            status = "Approved (simulated)" if message.startswith("Simulated transfer completed") else "Already approved (idempotent)"
+            st.session_state.transfers.append({"transaction_id":row["transaction_id"],"medicine":row["medicine"],"source":row["source"],"destination":row["destination"],"batch":row["batch"],"units":int(row["suggested_units"]),"status":status,"reviewer":st.user.get("email", ""),"date":str(date.today())})
             st.success(message)
             st.rerun()
     if st.session_state.transfers:
@@ -490,8 +565,13 @@ elif page == "Procurement Planning":
         alt="Medicine reorder quantities and priority scores by hospital.",
     )
     st.markdown("### Procurement logic")
-    st.latex(r"Reorder\ Point = (Average\ Daily\ Use \\times Lead\ Time) + Safety\ Stock")
-    st.latex(r"Suggested\ Order = max(0, Target\ Stock - Available\ Stock)")
+    st.latex(r"Target\ Stock = \lceil (Weighted\ Daily\ Use \times (Lead\ Time + 14)) + Minimum\ Reserve \rceil")
+    st.latex(r"Suggested\ Order = \max(0, Target\ Stock - Available\ Stock)")
+    st.caption(
+        "The 14-day buffer is a prototype modelling assumption, not a clinically "
+        "validated healthcare requirement. Target stock is rounded upward to the "
+        "nearest whole unit before calculating the non-negative procurement quantity."
+    )
     st.caption("Quantities are illustrative planning outputs and require review by authorised procurement staff.")
 
 elif page == "AI Decision Centre":

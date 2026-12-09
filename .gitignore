@@ -5,3 +5,8 @@ venv/
 .env
 .streamlit/secrets.toml
 .DS_Store
+/data/inventory.csv.lock
+/data/transfer_transactions.json
+/data/.transfer-ledger-*.tmp
+/data/.inventory-*.tmp
+.coverage
